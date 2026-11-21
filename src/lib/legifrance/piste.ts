@@ -11,7 +11,7 @@
  * à la couche suivante (OpenData DILA puis fallback static).
  */
 
-import { LegifranceError, type LegifranceArticle, type PisteTokenResponse } from './types'
+import { IndeterminateArticleStateError, LegifranceError, normalizeArticleEtat, type LegifranceArticle, type PisteTokenResponse } from './types'
 
 // URLs configurables via ENV — défaut sandbox (creds de test PISTE).
 // Pour passer en prod : PISTE_OAUTH_URL=https://oauth.piste.gouv.fr/api/oauth/token
@@ -165,7 +165,7 @@ async function readPisteArticle(
       texteHtml?: string
       dateDebut?: number
       dateFin?: number
-      etat?: string
+      etat?: unknown
       cid?: string
       nature?: string
       context?: {
@@ -181,6 +181,7 @@ async function readPisteArticle(
   if (lookup === 'version' && a.id !== requestedId) {
     throw new LegifranceError('La version de l’article renvoyée par PISTE diffère de la version demandée.', 'piste', true)
   }
+  const etat = normalizeArticleEtat(a.etat, 'piste', a.id || requestedId)
   const resolvedCid = a.cid || a.id
 
   // Code LEGITEXT non renvoyé directement par getArticle — utiliser le code
@@ -202,7 +203,7 @@ async function readPisteArticle(
     texte: a.texte || stripHtml(a.texteHtml || ''),
     date_debut: a.dateDebut ? new Date(a.dateDebut).toISOString() : null,
     date_fin: isStillInForce ? null : new Date(dateFinMs!).toISOString(),
-    etat: normalizeEtat(a.etat),
+    etat,
     url_legifrance: `https://www.legifrance.gouv.fr/codes/article_lc/${lookup === 'version' ? a.id : resolvedCid}`,
     version_num: 1,
     last_synced_at: new Date().toISOString(),
@@ -222,6 +223,29 @@ function stripHtml(html: string): string {
     .replace(/\s+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+/** Attend toutes les relectures pour qu’une panne rapide ne masque pas l’état
+ * indéterminé d’une version réellement reçue dans le même lot.
+ */
+async function readArticleBatch(
+  reads: Promise<LegifranceArticle | null>[],
+  onIndeterminateState?: (error: IndeterminateArticleStateError) => void,
+): Promise<LegifranceArticle[]> {
+  const articles: LegifranceArticle[] = []
+  let failure: PromiseRejectedResult | undefined
+  for (const result of await Promise.allSettled(reads)) {
+    if (result.status === 'fulfilled') {
+      if (result.value) articles.push(result.value)
+    } else if (result.reason instanceof IndeterminateArticleStateError) {
+      if (!onIndeterminateState) throw result.reason
+      onIndeterminateState(result.reason)
+    } else {
+      failure ??= result
+    }
+  }
+  if (failure) throw failure.reason
+  return articles
 }
 
 /**
@@ -296,19 +320,22 @@ export async function searchInCode(
   const articles: LegifranceArticle[] = []
   const batchSize = 5
   for (let i = 0; i < ids.length; i += batchSize) {
-    const batch = await Promise.all(ids.slice(i, i + batchSize).map(id => readPisteArticle(id, codeId, codeName, 'version')))
-    for (const article of batch) if (article) articles.push(article)
+    const reads = ids.slice(i, i + batchSize).map(id => readPisteArticle(id, codeId, codeName, 'version'))
+    const batch = await readArticleBatch(reads)
+    articles.push(...batch)
   }
   return articles
 }
 
 /**
  * Liste TOUS les articles d'un code (pour le full-sync hebdo).
- * Utilise /consult/code avec pagination.
+ * Le rappel permet à la synchronisation de compter les versions indéterminées
+ * et de poursuivre avec les articles classables du lot.
  */
 export async function* listArticlesOfCode(
   codeId: string,
   pageSize = 50,
+  onIndeterminateState?: (error: IndeterminateArticleStateError) => void,
 ): AsyncGenerator<LegifranceArticle[]> {
   interface PisteCodeResponse {
     sections?: Array<{
@@ -324,13 +351,11 @@ export async function* listArticlesOfCode(
     abrogated: false,
   })
 
-  const cids = extractAllCids(data)
+  const cids = [...new Set(extractAllCids(data))]
   for (let i = 0; i < cids.length; i += pageSize) {
     const batchCids = cids.slice(i, i + pageSize)
-    const batch = await Promise.all(
-      batchCids.map((cid) => getArticleByCid(cid, codeId)),
-    )
-    yield batch.filter((a): a is LegifranceArticle => a !== null)
+    const reads = batchCids.map(cid => getArticleByCid(cid, codeId))
+    yield await readArticleBatch(reads, onIndeterminateState)
   }
 }
 
@@ -357,14 +382,6 @@ function extractAllCids(node: unknown): string[] {
   }
 
   return cids
-}
-
-function normalizeEtat(raw?: string): 'VIGUEUR' | 'ABROGE' | 'MODIFIE' | 'PERIME' {
-  const v = (raw || '').toUpperCase()
-  if (v.includes('ABROG')) return 'ABROGE'
-  if (v.includes('MODIF')) return 'MODIFIE'
-  if (v.includes('PERIM')) return 'PERIME'
-  return 'VIGUEUR'
 }
 
 /** Export pour tests unitaires. */

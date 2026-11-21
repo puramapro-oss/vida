@@ -16,6 +16,7 @@ import { createServiceClient } from '@/lib/supabase'
 import { getArticleByCid as pisteGetArticle, isPisteConfigured } from './piste'
 import { LAW_CONTEXT_STATIC, searchStatic } from './static'
 import {
+  IndeterminateArticleStateError,
   LegifranceError,
   type LegifranceArticle,
   type LegifranceSearchResult,
@@ -159,6 +160,7 @@ async function l3GetFromPiste(cid: string): Promise<LegifranceArticle | null> {
   try {
     return await pisteGetArticle(cid)
   } catch (e) {
+    if (e instanceof IndeterminateArticleStateError) throw e
     if (e instanceof LegifranceError && !e.retriable) return null
     throw e
   }

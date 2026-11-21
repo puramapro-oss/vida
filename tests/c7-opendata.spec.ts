@@ -103,6 +103,22 @@ test.describe('C7 F3 — OpenData DILA fallback', () => {
     expect(article!.url_legifrance).toContain('LEGIARTI000006900001')
   })
 
+  test('le secours XML écarte les versions dont l’état est absent ou différé', async () => {
+    const dir = join(workDir, 'etats')
+    await fs.mkdir(dir)
+    await fs.writeFile(join(dir, 'valide.xml'), FAKE_ARTICLE_1.replace('VIGUEUR', 'ABROGE'))
+    for (const [name, tag] of [['absent', ''], ['differe', '<ETAT>VIGUEUR_DIFF</ETAT>']]) {
+      const path = join(dir, name + '.xml')
+      await fs.writeFile(path, FAKE_ARTICLE_2.replace('<ETAT>VIGUEUR</ETAT>', tag))
+      await expect(parseArticleXml(path)).rejects.toMatchObject({
+        name: 'IndeterminateArticleStateError', source: 'opendata', articleId: 'LEGIARTI000006900002',
+      })
+    }
+    const rows = []
+    for await (const article of walkExtractedDump(dir)) rows.push([article.cid, article.etat])
+    expect(rows).toEqual([['LEGIARTI000006900001', 'ABROGE']])
+  })
+
   test('extractDump + walkExtractedDump → 2 articles', async () => {
     const extractDir = join(workDir, 'extracted-1')
     await extractDump(mockDumpPath, extractDir)

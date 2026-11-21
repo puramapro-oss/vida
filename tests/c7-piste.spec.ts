@@ -6,7 +6,7 @@
 
 import { test, expect } from '@playwright/test'
 import { mock } from 'node:test'
-import { isPisteConfigured, getAccessToken, getArticleByCid, searchInCode, _internal } from '../src/lib/legifrance/piste'
+import { isPisteConfigured, getAccessToken, getArticleByCid, listArticlesOfCode, searchInCode, _internal } from '../src/lib/legifrance/piste'
 import { TARGETED_CODES, LegifranceError } from '../src/lib/legifrance/types'
 
 test.describe('C7 F2 — PISTE client', () => {
@@ -87,7 +87,7 @@ test.describe('C7 F2 — recherche PISTE par code', () => {
       if (new Headers(init?.headers).get('Content-Type') === 'application/x-www-form-urlencoded') {
         return Response.json({ access_token: 'test-token', expires_in: 3600 })
       }
-      const path = new URL(String(input)).pathname.match(/\/(?:search\/nearestVersion|search|consult\/getArticle)$/)?.[0]
+      const path = new URL(String(input)).pathname.match(/\/(?:search\/nearestVersion|search|consult\/(?:getArticle|code))$/)?.[0]
       if (!path) throw new Error('Appel hors contrat dans la recherche PISTE')
       const call = { path, body: JSON.parse(String(init?.body)) as Record<string, unknown> }
       calls.push(call)
@@ -108,7 +108,7 @@ test.describe('C7 F2 — recherche PISTE par code', () => {
           ] },
         ] }
       }
-      return { article: { id: body.id, cid: body.id === version ? stable : second, num: body.id === version ? '1172' : '1847', texte: 'Texte de test' } }
+      return { article: { id: body.id, cid: body.id === version ? stable : second, num: body.id === version ? '1172' : '1847', texte: 'Texte de test', etat: 'VIGUEUR' } }
     })
 
     const articles = await searchInCode(codeId, 'contrat', 2)
@@ -193,8 +193,50 @@ test.describe('C7 F2 — recherche PISTE par code', () => {
     }
   })
 
+  test('conserve les états simples et signale les états indéterminés de la version reçue', async () => {
+    for (const etat of [undefined, null, '', 7, 'INCONNU', 'TRANSFERE', 'VIGUEUR_DIFF', 'ABROGE_DIFF', 'MODIFIE_MORT_NE', 'NON_PERIME']) {
+      serve(() => ({ article: { id: version, cid: stable, etat } }))
+      await expect(getArticleByCid(stable)).rejects.toMatchObject({
+        name: 'IndeterminateArticleStateError', source: 'piste', retriable: false, articleId: version,
+      })
+    }
+    for (const [raw, expected] of [
+      ['VIGUEUR', 'VIGUEUR'], ['ABROGE', 'ABROGE'], ['MODIFIE', 'MODIFIE'], ['PERIME', 'PERIME'],
+      [' abrogé ', 'ABROGE'], ['modifié', 'MODIFIE'], ['périmé', 'PERIME'],
+    ]) {
+      serve(() => ({ article: { id: version, cid: stable, etat: raw } }))
+      expect((await getArticleByCid(stable))?.etat).toBe(expected)
+    }
+  })
+
+  test('une panne concurrente ne masque pas un état indéterminé réellement reçu', async () => {
+    serve(async ({ path, body }) => {
+      if (path === '/search/nearestVersion') return { title: codeTitle }
+      if (path === '/search') return { results: [{ titles: [{ cid: codeId }], sections: [{ extracts: [{ id: second }, { id: version }] }] }] }
+      if (body.id === second) throw new Error('Réseau indisponible')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      return { article: { id: version, cid: stable, etat: 'VIGUEUR_DIFF' } }
+    })
+    await expect(searchInCode(codeId, 'contrat')).rejects.toMatchObject({
+      name: 'IndeterminateArticleStateError', articleId: version,
+    })
+  })
+
+  test('le lot de synchronisation conserve les articles classables et identifie la version à vérifier', async () => {
+    const calls = serve(({ path, body }) => path === '/consult/code'
+      ? { articles: [{ cid: stable }, { cid: second }], sections: [{ articles: [{ cid: stable }] }] }
+      : { article: { id: body.id === stable ? version : second, cid: body.id, etat: body.id === stable ? 'ABROGE_DIFF' : 'MODIFIE' } })
+    const rejected: Error[] = []
+    const batches = listArticlesOfCode(codeId, 2, e => rejected.push(e))
+    const articles = []
+    for await (const batch of batches) articles.push(...batch)
+    expect(articles.map(a => [a.cid, a.etat])).toEqual([[second, 'MODIFIE']])
+    expect(rejected).toMatchObject([{ name: 'IndeterminateArticleStateError', articleId: version }])
+    expect(calls.filter(c => c.path === '/consult/getArticle').map(c => c.body.id)).toEqual([stable, second])
+  })
+
   test('la consultation historique par CID conserve son lien stable quand la version diffère', async () => {
-    const calls = serve(() => ({ article: { id: version, cid: stable, num: '1172' } }))
+    const calls = serve(() => ({ article: { id: version, cid: stable, num: '1172', etat: 'VIGUEUR' } }))
     const article = await getArticleByCid(stable, codeId, 'Code civil')
     expect(article).toMatchObject({ cid: stable, numero: '1172', url_legifrance: 'https://www.legifrance.gouv.fr/codes/article_lc/' + stable })
     expect(calls).toEqual([{ path: '/consult/getArticle', body: { id: stable } }])
