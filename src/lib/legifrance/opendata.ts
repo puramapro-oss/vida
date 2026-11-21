@@ -23,7 +23,7 @@ import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
 import * as tar from 'tar'
 import { XMLParser } from 'fast-xml-parser'
-import { LegifranceError, type LegifranceArticle, type ArticleEtat } from './types'
+import { LegifranceError, normalizeArticleEtat, type LegifranceArticle } from './types'
 
 const DILA_INDEX_URL = 'https://echanges.dila.gouv.fr/OPENDATA/LEGI/'
 const REQUEST_TIMEOUT_MS = 60_000 // 1 min pour le HTML listing
@@ -174,7 +174,7 @@ export async function parseArticleXml(xmlPath: string): Promise<LegifranceArticl
 
   const dateDebut = metaSpec.DATE_DEBUT as string | undefined
   const dateFin = metaSpec.DATE_FIN as string | undefined
-  const etatRaw = (metaSpec.ETAT as string | undefined) || ''
+  const etat = normalizeArticleEtat(metaSpec.ETAT, 'opendata', cid)
   const numero = (metaSpec.NUM as string | undefined) || ''
   const origine = (metaSpec.ORIGINE as string | undefined) || ''
 
@@ -191,7 +191,7 @@ export async function parseArticleXml(xmlPath: string): Promise<LegifranceArticl
     texte,
     date_debut: dateDebut ? normalizeDateIso(dateDebut) : null,
     date_fin: dateFin && dateFin !== '2999-01-01' ? normalizeDateIso(dateFin) : null,
-    etat: normalizeEtat(etatRaw),
+    etat,
     url_legifrance: `https://www.legifrance.gouv.fr/codes/article_lc/${cid}`,
     version_num: 1,
     last_synced_at: new Date().toISOString(),
@@ -219,18 +219,10 @@ export async function* walkExtractedDump(
         const article = await parseArticleXml(fullPath)
         if (article) yield article
       } catch {
-        // Silently skip malformed articles — logged upstream par ingest.
+        // Le parcours de masse écarte les XML illisibles et les états indéterminés.
       }
     }
   }
-}
-
-function normalizeEtat(raw: string): ArticleEtat {
-  const v = raw.toUpperCase()
-  if (v.includes('ABROG')) return 'ABROGE'
-  if (v.includes('MODIF')) return 'MODIFIE'
-  if (v.includes('PERIM')) return 'PERIME'
-  return 'VIGUEUR'
 }
 
 function normalizeDateIso(raw: string): string {

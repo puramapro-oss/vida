@@ -97,3 +97,30 @@ export class LegifranceError extends Error {
     this.name = 'LegifranceError'
   }
 }
+
+/** Une version a été reçue, mais son état demande une vérification à la source. */
+export class IndeterminateArticleStateError extends LegifranceError {
+  constructor(source: 'piste' | 'opendata', public readonly articleId: string, state: string) {
+    const label = state ? JSON.stringify(state.slice(0, 64)) : 'absent ou illisible'
+    super(`État juridique indéterminé pour ${articleId} (${label}).`, source)
+    this.name = 'IndeterminateArticleStateError'
+  }
+}
+
+/** Les états différés (VIGUEUR_DIFF, ABROGE_DIFF), TRANSFERE ou MODIFIE_MORT_NE
+ * demandent de vérifier la version. Le modèle VIDA ne représente que quatre états.
+ */
+export function normalizeArticleEtat(raw: unknown, source: 'piste' | 'opendata', articleId: string): ArticleEtat {
+  const state = typeof raw === 'string' ? raw.trim().normalize('NFC').toUpperCase() : ''
+  switch (state) {
+    case 'VIGUEUR':
+    case 'ABROGE':
+    case 'MODIFIE':
+    case 'PERIME':
+      return state
+    case 'ABROGÉ': return 'ABROGE'
+    case 'MODIFIÉ': return 'MODIFIE'
+    case 'PÉRIMÉ': return 'PERIME'
+    default: throw new IndeterminateArticleStateError(source, articleId, state)
+  }
+}

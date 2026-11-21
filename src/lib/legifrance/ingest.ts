@@ -228,7 +228,11 @@ export async function syncCodes(
     let codeArticleCount = 0
 
     try {
-      for await (const batch of listArticlesOfCode(codeId, BATCH_SIZE)) {
+      const batches = listArticlesOfCode(codeId, BATCH_SIZE, error => {
+        errors.push(error.message)
+        totalFailed++
+      })
+      for await (const batch of batches) {
         if (batch.length === 0) continue
 
         // Enrichir code_nom si manquant

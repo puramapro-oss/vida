@@ -11,6 +11,7 @@
 import { test, expect } from '@playwright/test'
 import { searchStatic, LAW_CONTEXT_STATIC } from '../src/lib/legifrance/static'
 import { searchArticles, getArticle, isUpstashConfigured, _internal } from '../src/lib/legifrance/cache'
+import { _internal as piste } from '../src/lib/legifrance/piste'
 import type { LegifranceArticle } from '../src/lib/legifrance/types'
 
 test.describe('C7 F4 — cache layered', () => {
@@ -60,6 +61,42 @@ test.describe('C7 F4 — cache layered', () => {
     }
   })
 
+  test('secours statique sur le code demandé avant la limite de résultats', async () => {
+    const before = process.env.LEGIFRANCE_FORCE_FALLBACK
+    process.env.LEGIFRANCE_FORCE_FALLBACK = 'static'
+    try {
+      const code = 'LEGITEXT000006073189'
+      const rows = await searchArticles({ query: 'allocation', topK: 1, codes: [code] })
+      expect(rows).toHaveLength(1)
+      expect(rows[0].source).toBe('static')
+      expect(rows[0].article.code).toBe(code)
+      expect(await searchArticles({ query: 'ARE chômage', codes: [code] })).toEqual([])
+    } finally {
+      if (before === undefined) delete process.env.LEGIFRANCE_FORCE_FALLBACK
+      else process.env.LEGIFRANCE_FORCE_FALLBACK = before
+    }
+  })
+
+  test('secours forcé par identifiant sans accès aux fournisseurs', async () => {
+    const before = process.env.LEGIFRANCE_FORCE_FALLBACK
+    const fetch = globalThis.fetch
+    let requests = 0
+    process.env.LEGIFRANCE_FORCE_FALLBACK = 'static'
+    globalThis.fetch = async () => {
+      requests++
+      throw new Error('Accès réseau inattendu')
+    }
+    try {
+      expect((await getArticle('STATIC_RSA_L262-1'))?.numero).toBe('L262-1')
+      expect(await getArticle('LEGIARTI000000000001')).toBeNull()
+      expect(requests).toBe(0)
+    } finally {
+      globalThis.fetch = fetch
+      if (before === undefined) delete process.env.LEGIFRANCE_FORCE_FALLBACK
+      else process.env.LEGIFRANCE_FORCE_FALLBACK = before
+    }
+  })
+
   test('getArticle chaîne : Postgres miss → PISTE skip (creds absents) → static lookup', async () => {
     // Aucun article réel en DB, PISTE non configuré → doit retourner static si cid match, sinon null
     const staticArticle = await getArticle('STATIC_RSA_L262-1')
@@ -68,6 +105,52 @@ test.describe('C7 F4 — cache layered', () => {
 
     const nonExistent = await getArticle('NONEXISTENT_CID_ZZZ')
     expect(nonExistent).toBeNull()
+  })
+
+  test('la façade distingue état indéterminé, absence et panne sans alimenter les caches', async () => {
+    const cid = 'LEGIARTI000000000001'
+    const originalFetch = globalThis.fetch
+    const keys = ['PISTE_CLIENT_ID', 'PISTE_CLIENT_SECRET', 'LEGIFRANCE_FORCE_FALLBACK', 'NEXT_PUBLIC_SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']
+    const previous = keys.map(key => process.env[key])
+    process.env.PISTE_CLIENT_ID = 'test'
+    process.env.PISTE_CLIENT_SECRET = 'test'
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'http://postgres.invalid'
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test'
+    delete process.env.LEGIFRANCE_FORCE_FALLBACK
+    piste.clearTokenCache()
+    let result: 'indeterminate' | 'missing' | 'offline' = 'indeterminate'
+    const methods: string[] = []
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input))
+      if (url.hostname === 'postgres.invalid') {
+        methods.push(init?.method ?? 'GET')
+        return Response.json([])
+      }
+      if (new Headers(init?.headers).get('Content-Type') === 'application/x-www-form-urlencoded') {
+        return Response.json({ access_token: 'test', expires_in: 3600 })
+      }
+      if (url.pathname.endsWith('/consult/getArticle')) {
+        if (result === 'offline') throw new Error('Transport PISTE indisponible')
+        if (result === 'missing') return new Response(null, { status: 404 })
+        return Response.json({ article: { id: cid, etat: 'TRANSFERE' } })
+      }
+      throw new Error('Appel inattendu')
+    }
+    try {
+      await expect(getArticle(cid)).rejects.toMatchObject({ name: 'IndeterminateArticleStateError', articleId: cid })
+      result = 'missing'
+      expect(await getArticle(cid)).toBeNull()
+      result = 'offline'
+      await expect(getArticle(cid)).rejects.toThrow('Transport PISTE indisponible')
+      expect(methods).toEqual(['GET', 'GET', 'GET'])
+    } finally {
+      globalThis.fetch = originalFetch
+      piste.clearTokenCache()
+      keys.forEach((key, i) => {
+        if (previous[i] === undefined) delete process.env[key]
+        else process.env[key] = previous[i]
+      })
+    }
   })
 
   test('Postgres L1 round-trip via upsert + getByCid', async () => {
